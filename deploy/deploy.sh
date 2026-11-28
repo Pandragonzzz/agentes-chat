@@ -27,7 +27,9 @@
 # a deploy key's line in authorized_keys can run this script alone, with the commit the caller sends:
 #   command="/srv/agentes/deploy/deploy.sh $SSH_ORIGINAL_COMMAND",restrict ssh-ed25519 AAAA...
 # With DEPLOY_IMAGE=ghcr.io/agentes-chat/agentes:edge before the script's path there, it pulls the
-# image CI publishes instead of building one.
+# image CI publishes instead of building one. A build that needs an HTTP proxy on this machine for
+# raw.githubusercontent.com (the fonts) or npm sets DEPLOY_BUILD_NETWORK=host, so the build's steps
+# run in the host's network; unset, the build is as before.
 #
 # Back by hand to the version that ran before the current one (one step; the next deploy moves on):
 #   git checkout --quiet --detach refs/deploy/previous && docker tag agentes:previous agentes:current
@@ -87,7 +89,18 @@ main() {
     docker pull --quiet "$DEPLOY_IMAGE"
     docker tag "$DEPLOY_IMAGE" agentes:next
   else
-    docker build --tag agentes:next .
+    # A build that needs this machine's HTTP proxy (the fonts' raw.githubusercontent.com, npm) sets
+    # DEPLOY_BUILD_NETWORK=host: the build's steps then run in the host's network, where the proxy is
+    # reachable (the build container's own network is not). The proxy variables are passed as build
+    # arguments, so they reach the build's steps but never its running containers. Unset, the
+    # command is exactly as before.
+    local -a network=() build_args=()
+    [[ -z ${DEPLOY_BUILD_NETWORK:-} ]] || network=(--network "$DEPLOY_BUILD_NETWORK")
+    for pair in "HTTP_PROXY=${HTTP_PROXY:-}" "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+      "NO_PROXY=${NO_PROXY:-}" "ALL_PROXY=${ALL_PROXY:-}"; do
+      [[ $pair == *=?* ]] && build_args+=(--build-arg "$pair")
+    done
+    docker build "${network[@]}" "${build_args[@]}" --tag agentes:next .
   fi
   if [[ -n $version ]]; then
     # In the image, not in the container's environment: a rollback to it, or a restart by hand, keeps its version.

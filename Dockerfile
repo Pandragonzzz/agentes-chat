@@ -4,12 +4,22 @@
 # The fonts live files use (ADR 0220): downloaded from the commits scripts/fonts/fonts.lock.json pins, each file
 # checked against its SHA-256, then instanced and converted. Cached until the lock or the script changes.
 FROM python:3.13-slim AS fonts
+# The font sources come from raw.githubusercontent.com. A build on a restricted network passes a
+# proxy with --build-arg (deploy/deploy.sh does when HTTP_PROXY/HTTPS_PROXY are set); the values are
+# build-time only and never part of the running image.
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
 RUN pip install --no-cache-dir --root-user-action=ignore "fonttools[woff]==4.60.1"
 COPY scripts/fonts /fonts-src
 RUN python -I /fonts-src/build.py /fonts-src/fonts.lock.json /fonts
 
 FROM oven/bun:1.4.4
 WORKDIR /app
+# Build-time proxy for bun install's registry; see the fonts stage. Build-time only.
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
 # A named volume mounted on an empty image directory takes its owner: FILES_DIR in docker-compose.yml.
 RUN install -d -o bun -g bun /data/files /data/speech
 COPY . .

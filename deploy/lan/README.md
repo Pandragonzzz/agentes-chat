@@ -1,198 +1,237 @@
-# Deploying this checkout on a server in a private network
+# Deploying this checkout to a server on the local network
 
-A push to `main` runs CI; when it passes, the [Deploy workflow](../../.github/workflows/deploy.yml)
-opens SSH to a server GitHub's own runners can't reach (a `192.168.x.x` address, say) and runs
-[`deploy/deploy.sh`](../deploy.sh) there. The script builds the commit's image, migrates the database
-while the running version still serves, recreates the containers, waits for health, and goes back to
-the previous image and commit by itself when the new version doesn't come up. People open the
-instance over Tailscale HTTPS: no domain and no published port.
+A push to `main` runs CI on GitHub's runners. Once it is green, the computer with the checkout runs
+[`deploy-from-mac.sh`](deploy-from-mac.sh): it checks that the commit is main's tip and that its CI
+run passed, pushes the commit to the server's bare repository over the local network, and runs
+[`deploy/deploy.sh`](../deploy.sh) there. The script builds the commit's image, migrates the
+database while the running version still serves, recreates the containers, waits for health, and
+goes back to the previous image and commit by itself when the new version doesn't come up. People
+open the instance over Tailscale HTTPS: no domain and no published port.
+
+The server never fetches GitHub: the code arrives over the local network from the computer that
+deploys. GitHub is the CI gate and the shared source of truth, nothing more; there is no
+self-hosted runner and no `Deploy` workflow.
 
 The pieces:
 
-- [`.github/workflows/deploy.yml`](../../.github/workflows/deploy.yml): the job, its secrets and its
-  variables.
-- [`deploy/deploy.sh`](../deploy.sh): the deploy on the server, with the checks and the rollback.
-- [`docker-compose.yml`](../../docker-compose.yml): the stack; its `tailscale` profile puts the app on
-  the tailnet with a certificate.
+- [`deploy-from-mac.sh`](deploy-from-mac.sh): the deploy, run on the computer with the checkout.
+- [`deploy/deploy.sh`](../deploy.sh): the server side, with the migration, the swap and the rollback.
+- [`docker-compose.yml`](../../docker-compose.yml): the stack; its `tailscale` profile puts the app
+  on the tailnet with a certificate.
 - [`SELF_HOSTING.md`](../../SELF_HOSTING.md): every setting, and the same steps by hand.
-
-The Deploy workflow must be on the default branch before GitHub runs it: a `workflow_run` workflow is
-taken from the default branch, so merge it into `main` first.
 
 ## What it needs
 
-- A 64-bit Linux server, 2 vCPU, 4 GB of RAM and 20 GB of disk to start. The image build downloads
-  about 2 GB of dependencies.
-- Docker Engine with the Compose v2 plugin, 2.23.1 or newer. A control panel (BT Panel, for example)
-  can install both from its Docker application; otherwise use Docker's own packages.
-- Git, and outbound HTTPS to GitHub, the package registries, Tailscale and the model providers.
-- A Tailscale account with MagicDNS and HTTPS certificates on (the Tailscale admin console, DNS page).
-- A self-hosted GitHub Actions runner in the same network as the server. It runs this workflow only;
-  CI stays on GitHub's runners.
+- The computer that deploys: `git`, `gh` (authenticated for the repository), and SSH access to the
+  server.
+- The server: a 64-bit Linux machine, 2 vCPU, 4 GB of RAM and 20 GB of disk to start; Docker Engine
+  with the Compose v2 plugin, 2.23.1 or newer. Here the register is 3.5 GiB of memory, so `.env`
+  sets `AGENTES_MEMORY=2g` (below).
+- The server reaches Docker Hub or a mirror, an npm registry or a mirror, and PyPI or a mirror for
+  the first build, and Tailscale. It does not need GitHub: the code is pushed over the local
+  network.
+- A Tailscale account with MagicDNS and HTTPS certificates on (the Tailscale admin console, DNS
+  page).
 
-GitHub disables workflows in a fork until they are enabled: open the repository's **Actions** tab and
-press **I understand my workflows, go ahead and enable them**. CI is the repository's full suite; on a
-private fork it uses that repository's Actions minutes.
+## 1. The server's checkout and the bare repository
 
-## 1. The server's checkout
+If the server can clone from GitHub:
 
 ```sh
-sudo mkdir -p /srv/agentes && sudo chown "$USER":"$USER" /srv/agentes
-git clone https://github.com/<owner>/<repository>.git /srv/agentes
+git clone --branch main https://github.com/<owner>/<repository>.git /srv/agentes
+```
+
+If `github.com` is blocked on the server (a proxy on this computer, `<mac-lan-ip>:7897`, reaches it),
+clone through that proxy. This is the only time the server needs GitHub:
+
+```sh
+git -c http.proxy=http://<mac-lan-ip>:7897 clone --branch main --single-branch \
+  https://github.com/<owner>/<repository>.git /srv/agentes
+```
+
+Then make the bare repository this computer pushes to, and point the checkout's `origin` at it, so
+`deploy.sh`'s `git fetch origin main` never leaves the machine:
+
+```sh
+git clone --bare /srv/agentes /srv/agentes.git
 cd /srv/agentes
+git remote set-url origin /srv/agentes.git
+git fetch origin
 ```
 
 The directory's name is Compose's project name, so the volumes are prefixed with it (`agentes_pgdata`,
-`agentes_files`, `agentes_tailscale-state`). `deploy.sh` runs `git fetch origin main` by itself; a private
-repository needs a read-only deploy key on the server
-(`git remote set-url origin git@github.com:<owner>/<repository>.git`, the key in `~/.ssh`).
-
-The SSH user that deploys must own this checkout, write `.env` beside it, and run Docker (be in the
-`docker` group, or be root).
+`agentes_files`, `agentes_tailscale-state`).
 
 ## 2. `.env`
 
 ```sh
 cd /srv/agentes
-(umask 077 && printf 'AGENTES_SECRET=%s\nPOSTGRES_PASSWORD=%s\nPUBLIC_URL=%s\nCOMPOSE_PROFILES=tailscale\nTS_AUTHKEY=%s\nAGENTES_IMAGE=agentes:current\nRUN_MIGRATIONS_ON_BOOT=false\n' \
-  "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" "https://agentes.<tailnet>.ts.net" "<tailscale auth key>" > .env)
+(umask 077 && printf 'AGENTES_SECRET=%s\nPOSTGRES_PASSWORD=%s\nPUBLIC_URL=%s\nSOURCE_URL=%s\nAGENTES_IMAGE=agentes:current\nRUN_MIGRATIONS_ON_BOOT=false\nAGENTES_MEMORY=2g\n' \
+  "$(openssl rand -base64 48)" "$(openssl rand -hex 24)" "http://127.0.0.1:3000" \
+  "https://github.com/<owner>/<repository>" > .env)
 ```
 
 - `AGENTES_SECRET` signs sessions and encrypts every key a workspace stores (model providers,
   connectors, mailboxes, databases). Back it up apart from the database, and never change it on a
   running instance.
 - `POSTGRES_PASSWORD` goes into the database URL, so it stays hex.
-- `PUBLIC_URL` is the exact address people open: `https://<TS_HOSTNAME>.<tailnet>.ts.net`, with
-  `TS_HOSTNAME` defaulting to `agentes`. Sign-in, the only browser origin allowed to change anything,
-  and every link the app sends come from it.
+- `PUBLIC_URL` starts as `http://127.0.0.1:3000`, for the first boot and the health check. It becomes
+  the tailnet address in §5.
+- `SOURCE_URL` is where the About screen points for this instance's source (AGPL-3.0 §13).
 - `AGENTES_IMAGE=agentes:current` and `RUN_MIGRATIONS_ON_BOOT=false` are what `deploy.sh` requires (it
   checks both): every deploy migrates before the switch, and a rollback runs the previous version on
   a database the newer one may have migrated.
-- `TS_AUTHKEY` joins the tailnet on the first start. Empty it once the node has joined: it keeps its
-  state in the `tailscale-state` volume, and the key is shown only once.
-- On a 4 GB server add `AGENTES_MEMORY=3g`: the default cap is `8g`, above the machine's memory, and
-  the app should brake before the kernel does.
+- `AGENTES_MEMORY=2g` leaves memory for Postgres, the panel and the system on a 4 GB server; the app
+  brakes at 70% of it. Raise it when the machine has more.
 
-Don't know the tailnet's name yet? Start Tailscale alone, read the name it got, then write
-`PUBLIC_URL` and empty `TS_AUTHKEY`:
+## 3. Images when Docker Hub is blocked
+
+Docker Hub is blocked in some networks. Pull the images from a mirror and give them their own tags,
+which `docker-compose.override.yml` then uses:
 
 ```sh
-docker compose up -d tailscale
-docker compose exec -T tailscale tailscale status --json | grep -A1 '"CertDomains"'
+pull() { docker pull "$1" && docker tag "$1" "$2"; }
+pull docker.m.daocloud.io/oven/bun:1.4.4 oven/bun:1.4.4
+pull docker.m.daocloud.io/library/python:3.13-slim python:3.13-slim
+pull docker.m.daocloud.io/pgvector/pgvector:0.8.7-pg18 pgvector/pgvector:0.8.7-pg18
+pull docker.m.daocloud.io/tailscale/tailscale:v1.102.5 tailscale/tailscale:v1.102.5
 ```
 
-The name it prints (for example `agentes.tail1234.ts.net`) with `https://` in front is `PUBLIC_URL`.
+A server-local, untracked `docker-compose.override.yml` replaces the digest-pinned images with those
+tags (Compose reads it automatically; it stays when `deploy.sh` checks out another commit):
 
-## 3. The first deploy
+```yaml
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+  tailscale:
+    image: tailscale/tailscale:v1.102.5
+```
+
+The tags are the same versions the compose file pins; only the digests are dropped, for the mirror
+copies. When the server reaches Docker Hub directly, delete this file and pull normally.
+
+## 4. The first build
+
+If npm is blocked, point Bun at a mirror with a server-local, untracked `.npmrc` (Bun reads it from
+the project root, and `COPY . .` puts it in the build):
+
+```sh
+printf 'registry=https://registry.npmmirror.com/\n' > /srv/agentes/.npmrc
+```
+
+Keep the two server-local files out of `git status`:
+
+```sh
+printf '.npmrc\ndocker-compose.override.yml\n' >> /srv/agentes/.git/info/exclude
+```
+
+The fonts stage uses PyPI and `raw.githubusercontent.com`. Run the first build with this computer's
+proxy (its proxy must accept connections from the server; Clash's **Allow LAN** does):
 
 ```sh
 cd /srv/agentes
-bash deploy/deploy.sh
+HTTPS_PROXY=http://<mac-lan-ip>:7897 HTTP_PROXY=http://<mac-lan-ip>:7897 \
+  NO_PROXY=localhost,127.0.0.1,postgres,agentes DEPLOY_BUILD_NETWORK=host \
+  DOCKER_BUILDKIT=1 bash deploy/deploy.sh
 ```
 
-No argument deploys `origin/main`'s tip. The first build downloads the dependencies and takes a few
-minutes; the script then migrates, recreates the containers and waits for the app's health check.
-`docker compose ps` shows `postgres`, `agentes` and `tailscale` healthy. The HTTPS certificate can
-take another minute.
+`DEPLOY_BUILD_NETWORK=host` runs the build's steps in the server's own network, where the proxy is
+reachable; the build container's network is not. `deploy.sh` also passes `HTTP_PROXY`, `HTTPS_PROXY`
+and `NO_PROXY` to the build as build arguments: they reach the build's steps and never its running
+containers. Both are optional and only for a build that needs the proxy.
 
-From a device signed in to the same tailnet (the server's own host may not resolve its userspace
-Tailscale address):
+The fonts stage is cached after it succeeds; later builds reuse it, and `.npmrc` covers npm. The
+first build downloads about 2 GB of dependencies and takes a while.
 
-```sh
-curl -fsS https://agentes.<tailnet>.ts.net/api/health
-```
+`docker compose ps` then shows `postgres` and `agentes` healthy, and
+`curl -fsS http://127.0.0.1:3000/api/health` answers `{"status":"ok",…}`.
 
-Open that address and create the first account: it owns the instance. Sign-up is closed after it
-(`ALLOW_SIGNUP=false`), and people join by invitation (SELF_HOSTING.md, Sign-up).
+## 5. Tailscale
 
-## 4. The runner
+1. In the Tailscale admin console's DNS page, turn on **MagicDNS** and **HTTPS Certificates**.
+2. Under **Settings → Keys**, generate an auth key (`tskey-auth-…`; reusable off is fine).
+3. Add to `.env`:
 
-1. Repository → **Settings → Actions → Runners → New self-hosted runner**, Linux x86-64. The page
-   prints the download and configuration commands for this repository.
-2. Give it the label `lan` (`./config.sh --url … --token … --labels lan`). The workflow runs on
-   `["self-hosted","lan"]` unless `DEPLOY_RUNNER` says otherwise.
-3. Install it as a service (`sudo ./svc.sh install <user>`, `sudo ./svc.sh start`).
+   ```sh
+   COMPOSE_PROFILES=tailscale
+   TS_AUTHKEY=<the key>
+   PUBLIC_URL=https://agentes.<tailnet>.ts.net
+   ```
 
-The runner can live on the server itself or on another machine in the same network. It needs `ssh`
-and nothing else: the build runs on the server.
+   `TS_HOSTNAME` defaults to `agentes`; the address is the node's name with the tailnet's. If you
+   don't know it yet, start Tailscale alone and read it:
+   `docker compose up -d tailscale`, then
+   `docker compose exec -T tailscale tailscale status --json | grep -A1 '"CertDomains"'`.
+4. Deploy again. The node joins and serves the app with a Tailscale certificate. Empty
+   `TS_AUTHKEY` afterwards: the node keeps its state in the `tailscale-state` volume.
+5. From a device signed in to the same tailnet, `curl -fsS https://agentes.<tailnet>.ts.net/api/health`
+   answers, and that address opens the app. The first account created owns the instance; sign-up is
+   closed after it (`ALLOW_SIGNUP=false`), and people join by invitation.
 
-**Keep CI off this runner.** `ci.yml`'s jobs use the repository variable `CI_RUNNER`; do not set it to
-this runner. On a public repository a pull request's code runs the `pull_request` workflow, and
-GitHub's own runners are the right place for that, not a machine inside this network. The deploy
-workflow never runs pull request code: it is triggered only by a green push to `main` or by hand
-from `main`.
+## 6. This computer
 
-## 5. The key and the settings
-
-On any machine:
+One-time setup:
 
 ```sh
 ssh-keygen -t ed25519 -C agentes-deploy -f ~/.ssh/agentes-deploy -N ''
 ssh-copy-id -i ~/.ssh/agentes-deploy.pub <deploy-user>@<server>
-ssh-keyscan -p <port> <server> > agentes-known_hosts
 ```
 
-**Secrets** (Settings → Secrets and variables → Actions → Secrets):
-
-| Secret | Value |
-| --- | --- |
-| `DEPLOY_HOST` | The server's address in the private network. |
-| `DEPLOY_USER` | The user whose key was just installed. |
-| `DEPLOY_SSH_KEY` | The contents of `~/.ssh/agentes-deploy` (the private key). |
-| `DEPLOY_KNOWN_HOSTS` | Recommended: the contents of `agentes-known_hosts`. Without it the first connection is accepted on trust. |
-
-**Variables** (the same page → Variables):
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `DEPLOY_PORT` | `22` | The SSH port. |
-| `DEPLOY_PATH` | `/srv/agentes` | The server's checkout. |
-| `DEPLOY_RUNNER` | `["self-hosted","lan"]` | A JSON list of the runner's labels. |
-| `DEPLOY_FORCED_COMMAND` | | `true` when `authorized_keys` restricts the key to the script (below). |
-
-**An approval before each deploy** (optional): Settings → Environments → New environment
-`production`, with required reviewers. The job names that environment, so a deploy waits for them.
-
-**Branch protection** (recommended): require CI's **CI result** check on `main`. The deploy runs the
-default branch's own copy of the workflow, so a protected `main` is also what protects the key.
-
-To keep the key from opening a shell, restrict it to the script in the server's
-`~/.ssh/authorized_keys` (the pattern at the top of `deploy/deploy.sh`):
+`~/.ssh/config` (so `git push lan` and `ssh` use that key):
 
 ```
-command="/srv/agentes/deploy/deploy.sh $SSH_ORIGINAL_COMMAND",restrict <the public key line>
+Host agentes-lan
+  HostName <server>
+  User <deploy-user>
+  IdentityFile ~/.ssh/agentes-deploy
+  IdentitiesOnly yes
 ```
 
-and set the `DEPLOY_FORCED_COMMAND` variable to `true`: the job then sends only the commit SHA. The
-script refuses anything that is not a commit on `main`. Adjust the path if `DEPLOY_PATH` differs.
+The `lan` remote, in the checkout:
 
-## 6. What a deploy does
+```sh
+git remote add lan agentes-lan:/srv/agentes.git
+```
 
-- A push to `main` runs CI. When CI passes, Deploy starts on the self-hosted runner (the
-  `workflow_run` trigger).
-- The job SSHes to the server and runs `deploy/deploy.sh <sha>` in `DEPLOY_PATH`.
-- The script fetches `origin main` and refuses a commit that is not on `main`, or one older than the
-  checkout. While a backup's `pg_dump` runs it waits (up to 5 minutes) before migrating.
+`gh auth login` once; the deploy script reads the CI run through the GitHub API. In a network where
+`api.github.com` needs a proxy, export `HTTPS_PROXY` for the script.
+
+The deploy:
+
+```sh
+deploy/lan/deploy-from-mac.sh --wait
+```
+
+Without an argument it deploys `HEAD`, which must be the tip of `main` **and pushed to GitHub** (the
+CI run it checks is the push-triggered run). `--wait` watches a CI run still in progress;
+`CI_WAIT_MINUTES` (default 60) bounds it. `LAN_HOST`, `LAN_PATH` (default `/srv/agentes`) and
+`LAN_REMOTE` (default `lan`) override the settings above. A shallow checkout can push new commits on
+top of its tip; if a push is refused, `git fetch --unshallow origin` once.
+
+## 7. What a deploy does
+
+- A push to `main` runs CI; the deploy script refuses a commit that is not main's tip or whose
+  push-triggered CI run didn't succeed.
+- It pushes the commit to `<server>:/srv/agentes.git` over SSH on the local network.
+- On the server, `deploy/deploy.sh` fetches that bare repository, refuses a commit not on `main`, and
+  waits while a backup's `pg_dump` runs (up to 5 minutes) before migrating.
 - It builds `agentes:next`, runs the migrations with the running version still serving, moves
   `agentes:current` to the new image, and brings the services up with `--wait`, past the image's
   120-second health-check start period.
 - A version that doesn't become healthy goes back: the previous image is tagged `agentes:current`,
   the checkout returns to the previous commit, and its services are brought up again. The deploy's
-  log says so and the job fails.
+  log says so and the command fails.
 - The optional `speech` service is built after the app is live and never holds a deploy.
 
 Requests fail for a few seconds while the new container boots, and up to about 25 more while agent
 runs finish. A version that never gets healthy keeps the app down for up to 150 seconds more, until
 the rollback.
 
-**By hand:** Actions → Deploy → Run workflow, from `main`, with a full commit SHA or empty for
-`main`'s tip. The same command works from a machine in the network:
+**By hand**, from the server: `cd /srv/agentes && bash deploy/deploy.sh` deploys the bare
+repository's `main` tip, without the CI check the script makes.
 
-```sh
-ssh <deploy-user>@<server> "cd /srv/agentes && bash deploy/deploy.sh"
-```
-
-## 7. Backups and a way back
+## 8. Backups and a way back
 
 - **`AGENTES_SECRET`** must be backed up apart from the database: a database restored without it has
   every workspace's stored keys unreadable.
@@ -212,7 +251,7 @@ docker compose up --detach --wait $(docker compose config --services | grep -vx 
 Migrations do not reverse: the previous version runs on the migrated database. That is why `ci.yml`
 checks that a migration keeps the running version working (`scripts/check-migrations.ts`).
 
-## 8. With BT Panel (or another control panel)
+## 9. With BT Panel (or another control panel)
 
 - The stack belongs to Docker Compose, not to the panel: run the commands in the panel's terminal,
   and its Docker page lists the containers. Do not split the services into separate panel apps: the
@@ -223,24 +262,26 @@ checks that a migration keeps the running version working (`scripts/check-migrat
   origin is an address the app doesn't trust, and sign-in fails with "Invalid origin". To use a
   domain instead, see SELF_HOSTING.md's nginx and Caddy sections.
 - The panel's firewall can stay closed to the internet; Tailscale reaches its coordination servers
-  outbound. Keep SSH reachable from the runner.
-- A panel cron job is a fallback for the runner: `cd /srv/agentes && bash deploy/deploy.sh` runs the
-  same deploy, but it doesn't wait for CI.
+  outbound. Keep SSH reachable from the computer that deploys.
 
-## 9. When something is wrong
+## 10. When something is wrong
 
 | What you see | What happened | What to do |
 | --- | --- | --- |
-| The Deploy job stays queued | No runner with every label is online. | Settings → Actions → Runners: the runner is Idle, and its labels include `lan` (or set `DEPLOY_RUNNER`). |
-| `deploy: not on main` | The SHA isn't on `main` (a manual run with another branch's commit). | Merge it, or deploy `main`'s tip. |
-| `deploy: .env needs AGENTES_IMAGE=agentes:current and RUN_MIGRATIONS_ON_BOOT=false` | The server's `.env` is missing one of the two lines. | Add it exactly (top of `deploy/deploy.sh`). |
-| `Permission denied (publickey)` | The key in `DEPLOY_SSH_KEY` isn't in the user's `authorized_keys`, or the user or port is wrong. | Check `ssh -i <key> -p <port> <user>@<host>`. |
-| `docker: command not found`, or Compose older than 2.23.1 | Docker or the Compose plugin is missing or old. | Install or upgrade Docker; `docker compose version --short`. |
+| `not the tip of main` | The local commit isn't pushed, or `main` moved. | Push it to `main` (which starts CI), pull, and deploy the tip. |
+| `no CI run for … yet` | The commit isn't on `main`, so no push-triggered run exists. | Push to `main`; use `--wait`. |
+| `CI failure` | The push-triggered CI run failed. | Read the run the message links; fix and push again. |
+| The push is refused | The checkout is shallow, or the server's `main` moved. | `git fetch --unshallow origin`; check the server's bare repository. |
+| `Permission denied (publickey)` | The key in `~/.ssh/config` isn't in the server user's `authorized_keys`. | Check `ssh agentes-lan`. |
+| The initial clone is very slow | `github.com` is blocked on the server. | Clone through this computer's proxy (§1). |
+| Docker pulls fail | Docker Hub is blocked. | Pull the mirror images and keep the override (§3). |
+| The build can't fetch fonts or PyPI | The first build needs this computer's proxy. | Run it with `HTTPS_PROXY`/`HTTP_PROXY` (§4). |
+| `bun install` can't reach npm | npm is blocked. | The `.npmrc` mirror (§4). |
+| `deploy: .env needs AGENTES_IMAGE=agentes:current and RUN_MIGRATIONS_ON_BOOT=false` | The server's `.env` is missing one of the two lines. | Add it exactly (top of `deploy.sh`). |
 | "Invalid origin" on sign-in | `PUBLIC_URL` isn't the exact address opened. | Fix it in `.env` and deploy again; list other addresses in `EXTRA_TRUSTED_ORIGINS`. |
-| The HTTPS address doesn't answer | The tailnet's HTTPS certificates are off, or the certificate is still being issued. | Enable HTTPS on the DNS page of the admin console; `docker compose logs tailscale`. |
-| `tailscale` is unhealthy and the deploy rolls back | `TS_AUTHKEY` is expired, revoked or already used, or the hostname is taken. | Generate a new auth key and deploy again; `docker compose logs tailscale`. |
-| The app restarts, or Postgres is slow | `AGENTES_MEMORY` is at or above the server's memory. | `AGENTES_MEMORY=3g` on a 4 GB server. |
-| The deploy failed and the app is down | The new version didn't get healthy, and the rollback didn't either. | `docker compose logs agentes`; bring the previous image up with the commands in §7. |
+| `tailscale` is unhealthy | `TS_AUTHKEY` is expired, revoked or already used, or HTTPS/MagicDNS is off. | A new key and §5; `docker compose logs tailscale`. |
+| The app restarts, or Postgres is slow | `AGENTES_MEMORY` is at or above the server's memory. | Lower it; on a 4 GB server, `2g`. |
+| The deploy failed and the app is down | The new version didn't get healthy, and the rollback didn't either. | `docker compose logs agentes`; bring the previous image up with §8. |
 
 Every setting is in `.env.example` and SELF_HOSTING.md; the deploy's own checks and limits are at the
 top of `deploy/deploy.sh`.
