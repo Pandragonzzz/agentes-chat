@@ -27,10 +27,12 @@
 # a deploy key's line in authorized_keys can run this script alone, with the commit the caller sends:
 #   command="/srv/agentes/deploy/deploy.sh $SSH_ORIGINAL_COMMAND",restrict ssh-ed25519 AAAA...
 # With DEPLOY_IMAGE=ghcr.io/agentes-chat/agentes:edge before the script's path there, it pulls the
-# image CI publishes instead of building one. A build that needs an HTTP proxy on this machine for
-# raw.githubusercontent.com (the fonts) or npm sets DEPLOY_BUILD_NETWORK=host, so the build's steps
-# run in the host's network; unset, the build is as before. The image build needs BuildKit
-# (DOCKER_BUILDKIT=1): the fonts stage keeps its downloads in a cache mount.
+# image CI publishes instead of building one; DEPLOY_IMAGE=local:<tag> uses an image already on this
+# machine, as deploy/lan/deploy-from-mac.sh does with the arm64 image GitHub built. A build that
+# needs an HTTP proxy on this machine for raw.githubusercontent.com (the fonts) or npm sets
+# DEPLOY_BUILD_NETWORK=host, so the build's steps run in the host's network; unset, the build is as
+# before. The image build needs BuildKit (DOCKER_BUILDKIT=1): the fonts stage keeps its downloads
+# in a cache mount.
 #
 # Back by hand to the version that ran before the current one (one step; the next deploy moves on):
 #   git checkout --quiet --detach refs/deploy/previous && docker tag agentes:previous agentes:current
@@ -87,8 +89,14 @@ main() {
   fi
   echo "deploy: ${target:0:7}${version:+ ($version)}"
   if [[ -n ${DEPLOY_IMAGE:-} ]]; then
-    docker pull --quiet "$DEPLOY_IMAGE"
-    docker tag "$DEPLOY_IMAGE" agentes:next
+    # local:<tag> is an image already on this machine (the arm64 image GitHub built, loaded from its
+    # artifact); any other value is pulled from its registry.
+    if [[ $DEPLOY_IMAGE == local:* ]]; then
+      docker tag "${DEPLOY_IMAGE#local:}" agentes:next
+    else
+      docker pull --quiet "$DEPLOY_IMAGE"
+      docker tag "$DEPLOY_IMAGE" agentes:next
+    fi
   else
     # A build that needs this machine's HTTP proxy (the fonts' raw.githubusercontent.com, npm) sets
     # DEPLOY_BUILD_NETWORK=host: the build's steps then run in the host's network, where the proxy is

@@ -1,0 +1,56 @@
+name: Image
+
+# Builds the app image for the server's architecture (arm64) on GitHub's arm64 runner and uploads
+# it as an artifact. A server that can't run vite (memory) or can't reach GitHub never builds:
+# deploy/lan/deploy-from-mac.sh downloads this artifact, loads it on the server and runs
+# deploy/deploy.sh with DEPLOY_IMAGE=local:agentes:<commit> (no pull, no build).
+#
+# The artifact agentes-image-<commit> holds agentes-image.tar.gz, a `docker save` of
+# agentes:<commit>. It is kept for 14 days. Public repositories run the arm64 runner free; set
+# IMAGE_RUNNER to move it. The build needs no test result: CI is the gate, and the deploy script
+# waits for both this workflow and CI before it touches the server.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push supersedes the older image: the deploy only ever ships main's tip.
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    name: Image (linux/arm64)
+    runs-on: ${{ vars.IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: agentes:${{ github.sha }}
+          cache-from: type=gha,scope=image-arm64
+          cache-to: type=gha,scope=image-arm64,mode=max
+      - name: Save
+        run: |
+          docker save "agentes:$GITHUB_SHA" | gzip -1 > agentes-image.tar.gz
+          ls -lh agentes-image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentes-image-${{ github.sha }}
+          path: agentes-image.tar.gz
+          if-no-files-found: error
+          retention-days: 14
