@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.request
 from io import BytesIO
 
@@ -40,11 +41,23 @@ def url_of(entry, path):
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=120) as response:
-        data = response.read()
-    if len(data) > 40 * 1024 * 1024:
-        raise SystemExit(f"{url}: over 40 MB")
-    return data
+    # A network in a restricted country reaches raw.githubusercontent.com through a proxy that drops
+    # a connection now and then; a retry with backoff turns that into a delay instead of a failed
+    # build. The SHA-256 check in `checked` still decides what is used.
+    attempts = 6
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                data = response.read()
+            if len(data) > 40 * 1024 * 1024:
+                raise SystemExit(f"{url}: over 40 MB")
+            return data
+        except (urllib.error.URLError, OSError) as error:
+            if attempt + 1 == attempts:
+                raise
+            delay = min(30, 2**attempt)
+            print(f"{url}: {error}; retrying in {delay}s ({attempt + 1}/{attempts - 1})", file=sys.stderr)
+            time.sleep(delay)
 
 
 def sources(entry):
