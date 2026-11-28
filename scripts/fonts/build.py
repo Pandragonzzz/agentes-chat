@@ -22,6 +22,7 @@ Needs fontTools with WOFF2 support (`pip install "fonttools[woff]"`).
 """
 
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -40,10 +41,25 @@ def url_of(entry, path):
     return f"https://raw.githubusercontent.com/{entry['repo']}/{entry['commit']}/{path}"
 
 
+def cache_path(url):
+    root = os.environ.get("FONTS_CACHE")
+    if not root:
+        return None
+    return os.path.join(root, hashlib.sha256(url.encode()).hexdigest())
+
+
 def fetch(url):
     # A network in a restricted country reaches raw.githubusercontent.com through a proxy that drops
-    # a connection now and then; a retry with backoff turns that into a delay instead of a failed
-    # build. The SHA-256 check in `checked` still decides what is used.
+    # a connection now and then. The Dockerfile's cache mount keeps what was downloaded across
+    # builds, so a failure costs one file, and a retry with backoff turns a dropped connection into
+    # a delay. The SHA-256 check in `checked` still decides what is used.
+    path = cache_path(url)
+    if path and os.path.exists(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) <= 40 * 1024 * 1024:
+            return data
+        os.remove(path)
     attempts = 6
     for attempt in range(attempts):
         try:
@@ -51,8 +67,14 @@ def fetch(url):
                 data = response.read()
             if len(data) > 40 * 1024 * 1024:
                 raise SystemExit(f"{url}: over 40 MB")
+            if path:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                temporary = f"{path}.{os.getpid()}.tmp"
+                with open(temporary, "wb") as f:
+                    f.write(data)
+                os.replace(temporary, path)
             return data
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             if attempt + 1 == attempts:
                 raise
             delay = min(30, 2**attempt)

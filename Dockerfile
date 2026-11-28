@@ -12,7 +12,10 @@ ARG HTTPS_PROXY
 ARG NO_PROXY
 RUN pip install --no-cache-dir --root-user-action=ignore "fonttools[woff]==4.60.1"
 COPY scripts/fonts /fonts-src
-RUN python -I /fonts-src/build.py /fonts-src/fonts.lock.json /fonts
+# The cache mount keeps the downloaded font sources across builds: a dropped connection costs one
+# file, not every file. BuildKit is required (deploy.sh builds with DOCKER_BUILDKIT=1).
+RUN --mount=type=cache,target=/fonts-cache \
+    FONTS_CACHE=/fonts-cache python -I /fonts-src/build.py /fonts-src/fonts.lock.json /fonts
 
 FROM oven/bun:1.4.4
 WORKDIR /app

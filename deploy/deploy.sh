@@ -29,7 +29,8 @@
 # With DEPLOY_IMAGE=ghcr.io/agentes-chat/agentes:edge before the script's path there, it pulls the
 # image CI publishes instead of building one. A build that needs an HTTP proxy on this machine for
 # raw.githubusercontent.com (the fonts) or npm sets DEPLOY_BUILD_NETWORK=host, so the build's steps
-# run in the host's network; unset, the build is as before.
+# run in the host's network; unset, the build is as before. The image build needs BuildKit
+# (DOCKER_BUILDKIT=1): the fonts stage keeps its downloads in a cache mount.
 #
 # Back by hand to the version that ran before the current one (one step; the next deploy moves on):
 #   git checkout --quiet --detach refs/deploy/previous && docker tag agentes:previous agentes:current

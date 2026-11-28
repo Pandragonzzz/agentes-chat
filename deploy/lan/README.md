@@ -141,6 +141,10 @@ reachable; the build container's network is not. `deploy.sh` also passes `HTTP_P
 and `NO_PROXY` to the build as build arguments: they reach the build's steps and never its running
 containers. Both are optional and only for a build that needs the proxy.
 
+The fonts stage keeps its downloaded sources in a BuildKit cache mount (`/fonts-cache`), so a build
+that fails on the network resumes where it stopped. `DOCKER_BUILDKIT=1` in the command above is
+required for that.
+
 The fonts stage is cached after it succeeds; later builds reuse it, and `.npmrc` covers npm. The
 first build downloads about 2 GB of dependencies and takes a while.
 
