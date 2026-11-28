@@ -1,0 +1,128 @@
+name: Deploy
+
+# Deploys a commit of main that CI passed to a server GitHub's own runners can't reach (a private
+# network such as 192.168.x.x): the job runs on a self-hosted runner in that network, opens SSH to the
+# server and runs deploy/deploy.sh, which builds the commit's image, migrates while the running version
+# still serves, recreates the containers, waits for health and goes back by itself when the new version
+# doesn't come up. deploy/lan/README.md sets the server up.
+#
+# The runner runs this file and an SSH client, never pull request code: ci.yml keeps CI on GitHub's
+# runners (do not point CI_RUNNER at this runner in a public repository), and this workflow runs only
+# from the default branch, after a green push to main, or on demand from main.
+#
+# Settings, in Settings → Secrets and variables → Actions:
+#   Secrets   DEPLOY_HOST           the server's address in that network
+#             DEPLOY_USER           the SSH user that runs deploy/deploy.sh and Docker
+#             DEPLOY_SSH_KEY        that user's private key, in OpenSSH format
+#             DEPLOY_KNOWN_HOSTS    optional: the server's known_hosts line, from ssh-keyscan
+#   Variables DEPLOY_PORT           optional, the SSH port (default 22)
+#             DEPLOY_PATH           optional, the server's checkout (default /srv/agentes)
+#             DEPLOY_RUNNER         optional, a JSON list of runner labels
+#                                   (default ["self-hosted","lan"])
+#             DEPLOY_FORCED_COMMAND optional, true when authorized_keys restricts the key to
+#                                   deploy/deploy.sh (the pattern at the top of that file); the job
+#                                   then sends only the commit SHA
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit on main to deploy (empty: main's tip)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # One deploy at a time, never interrupting one in progress: the waiting one is the newest dispatch,
+  # which is the commit that should be live anyway.
+  group: deploy-lan
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: Deploy to the server
+    # A green push to main, or a manual run from main: a branch's own copy of this file would run with
+    # the deployment's secrets, so branches never deploy.
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ${{ fromJSON(vars.DEPLOY_RUNNER || '["self-hosted","lan"]') }}
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - name: Check the settings
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_USER }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DIR: ${{ vars.DEPLOY_PATH || '/srv/agentes' }}
+        run: |
+          missing=()
+          [ -n "$HOST" ] || missing+=(DEPLOY_HOST)
+          [ -n "$SSH_USER" ] || missing+=(DEPLOY_USER)
+          [ -n "$KEY" ] || missing+=(DEPLOY_SSH_KEY)
+          if ((${#missing[@]})); then
+            echo "::error::Missing repository secrets: ${missing[*]}"
+            exit 1
+          fi
+          [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || { echo "::error::DEPLOY_PORT is not a port: $PORT"; exit 1; }
+          [[ "$DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::DEPLOY_PATH is not an absolute path: $DIR"; exit 1; }
+
+      - name: The key
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/deploy"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/deploy/key"
+          if [ -n "$KNOWN_HOSTS" ]; then
+            printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/deploy/known_hosts"
+          else
+            : > "$RUNNER_TEMP/deploy/known_hosts"
+            echo "::warning::DEPLOY_KNOWN_HOSTS is unset: the server's host key is learned on first use."
+          fi
+
+      - name: Deploy
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_USER }}
+          PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          DIR: ${{ vars.DEPLOY_PATH || '/srv/agentes' }}
+          FORCED: ${{ vars.DEPLOY_FORCED_COMMAND }}
+          SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.workflow_run.head_sha }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          [[ -z "$SHA" || "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a full commit SHA: $SHA"; exit 1; }
+          if [ "$FORCED" = "true" ]; then
+            # authorized_keys runs the script itself; the whole command sent is its argument.
+            remote="$SHA"
+          else
+            remote="cd '$DIR' && exec bash deploy/deploy.sh"
+            [ -z "$SHA" ] || remote+=" '$SHA'"
+          fi
+          strict=accept-new
+          [ -z "$KNOWN" ] || strict=yes
+          ssh -i "$RUNNER_TEMP/deploy/key" -p "$PORT" \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o "StrictHostKeyChecking=$strict" \
+            -o "UserKnownHostsFile=$RUNNER_TEMP/deploy/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=120 \
+            "$SSH_USER@$HOST" "$remote"
+
+      - name: Forget the key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy"

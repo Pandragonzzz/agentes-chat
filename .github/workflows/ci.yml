@@ -36,10 +36,14 @@ on:
 permissions:
   contents: read
 
+# The images a release publishes. A fork's GITHUB_TOKEN can't push to the upstream namespace: a fork
+# publishes nothing by default (the build job's condition below), and deploys build the image on the
+# server instead (deploy/deploy.sh, deploy/lan/README.md). To publish from a fork, set these three
+# variables to its own names and PUBLISH_IMAGES=true.
 env:
-  APP_IMAGE: ghcr.io/agentes-chat/agentes
-  BACKUP_IMAGE: ghcr.io/agentes-chat/backup
-  SPEECH_IMAGE: ghcr.io/agentes-chat/speech
+  APP_IMAGE: ${{ vars.APP_IMAGE || 'ghcr.io/agentes-chat/agentes' }}
+  BACKUP_IMAGE: ${{ vars.BACKUP_IMAGE || 'ghcr.io/agentes-chat/backup' }}
+  SPEECH_IMAGE: ${{ vars.SPEECH_IMAGE || 'ghcr.io/agentes-chat/speech' }}
 
 # A newer push supersedes a running check of the same branch or pull request (on main only the newest
 # commit's image matters); a release tag's run is never cancelled. A pull request's runs and a manual run
@@ -598,7 +602,9 @@ jobs:
   # request, so a tag a deployment tracks can never point at a build the tests rejected. main → :edge
   # (moving head); version tags → :1.2.3, :1.2 and :latest (metadata-action adds :latest to semver
   # tags by itself). A private copy of the repository publishes tags only (an edge image costs about
-  # 10 runner minutes there; public repositories run them free). The backup and speech services' images
+  # 10 runner minutes there; public repositories run them free). A fork publishes nothing by default,
+  # since its token can't push the upstream namespace; PUBLISH_IMAGES=true with APP_IMAGE,
+  # BACKUP_IMAGE and SPEECH_IMAGE set to its own names publishes from it. The backup and speech services' images
   # ship on the same tags, so the standalone compose file needs no build context. The speech image has no
   # layer cache: its models (about 700 MB) would crowd the app's layers out of the repository's cache
   # quota. It is optional like its service: a build that fails (its models come from Hugging Face)
@@ -614,6 +620,7 @@ jobs:
     if: >-
       github.event_name == 'push' && needs.changes.outputs.image == 'true' &&
       (github.ref_type == 'tag' || !github.event.repository.private) &&
+      (!github.event.repository.fork || vars.PUBLISH_IMAGES == 'true') &&
       !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     strategy:
       fail-fast: false
