@@ -25,3 +25,7 @@ docs/design/telas/
 
 # Translation work files (bun run i18n:missing)
 i18n-work/
+
+# Font sources this computer fetches for the server's BuildKit cache (deploy/lan/fetch-fonts.sh).
+fonts-cache/*
+!fonts-cache/.keep

@@ -145,6 +145,19 @@ The fonts stage keeps its downloaded sources in a BuildKit cache mount (`/fonts-
 that fails on the network resumes where it stopped. `DOCKER_BUILDKIT=1` in the command above is
 required for that.
 
+If the server's own path to `raw.githubusercontent.com` is slow or blocked, fetch the sources on this
+computer and seed the server's cache:
+
+```sh
+HTTPS_PROXY=http://<proxy> deploy/lan/fetch-fonts.sh
+```
+
+It downloads every file `scripts/fonts/fonts.lock.json` names through this computer's proxy, checks
+each SHA-256, sends them to the server's `/srv/fonts-cache`, and writes them into the BuildKit
+`/fonts-cache` mount. The server's build then reads the cache and never fetches a font. Re-run it
+after the lock changes. On a Mac whose `python3` is Python.org's (no CA bundle), run it with
+`PYTHON=/usr/bin/python3` or `SSL_CERT_FILE=/etc/ssl/cert.pem`.
+
 The fonts stage is cached after it succeeds; later builds reuse it, and `.npmrc` covers npm. The
 first build downloads about 2 GB of dependencies and takes a while.
 

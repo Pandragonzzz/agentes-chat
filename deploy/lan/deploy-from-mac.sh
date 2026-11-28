@@ -111,4 +111,7 @@ fi
 
 echo "deploy: ${sha:0:7} passed CI; pushing to $remote"
 git push --quiet "$remote" "$sha:refs/heads/main"
+# The path and the commit are validated above and quoted for the remote shell; expanding them here
+# is intended.
+# shellcheck disable=SC2029
 ssh "$host" "cd '$path' && bash deploy/deploy.sh '$sha'"
