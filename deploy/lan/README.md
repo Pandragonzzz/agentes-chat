@@ -96,7 +96,7 @@ their own tags, which a server-local `docker-compose.override.yml` then uses:
 ```sh
 pull() { docker pull "$1" && docker tag "$1" "$2"; }
 pull docker.m.daocloud.io/pgvector/pgvector:0.8.7-pg18 pgvector/pgvector:0.8.7-pg18
-pull docker.m.daocloud.io/tailscale/tailscale:v1.102.5 tailscale/tailscale:v1.102.5
+pull docker.m.daocloud.io/tailscale/tailscale:v1.104.7 tailscale/tailscale:v1.104.7
 ```
 
 ```yaml
@@ -105,7 +105,7 @@ services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg18
   tailscale:
-    image: tailscale/tailscale:v1.102.5
+    image: tailscale/tailscale:v1.104.7
 ```
 
 The tags are the same versions the compose file pins; only the digests are dropped, for the mirror
