@@ -139,7 +139,8 @@ git remote add lan agentes-lan:/srv/agentes.git
 
 `gh auth login` once; the deploy script reads CI, the image run and its artifact through the GitHub
 API. In a network where GitHub needs a proxy, export `HTTPS_PROXY` for the script (the artifact
-download follows it).
+download follows it). If the proxy is flaky for the API, add `NO_PROXY=api.github.com` to that
+export: the API goes direct and only the artifact download uses the proxy.
 
 The deploy:
 

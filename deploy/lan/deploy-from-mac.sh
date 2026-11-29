@@ -147,7 +147,18 @@ git push --quiet "$remote" "$sha:refs/heads/main"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "deploy: downloading the image artifact"
-gh run download "$image_run" --repo "$repo" --name "agentes-image-$sha" --dir "$tmp"
+downloaded=false
+for attempt in 1 2 3 4 5; do
+  rm -rf "${tmp:?}"/*
+  if gh run download "$image_run" --repo "$repo" --name "agentes-image-$sha" --dir "$tmp"; then
+    downloaded=true
+    break
+  fi
+  [ "$attempt" -eq 5 ] && break
+  echo "deploy: the artifact download failed; retrying in 5s ($attempt/5)" >&2
+  sleep 5
+done
+[ "$downloaded" = true ] || { echo "deploy: could not download the image artifact" >&2; exit 1; }
 echo "deploy: loading the image on $host"
 gzip -dc "$tmp/agentes-image.tar.gz" | ssh "$host" 'docker load'
 
